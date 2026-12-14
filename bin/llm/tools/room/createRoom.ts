@@ -13,7 +13,7 @@
  */
 
 import { type RoomDefinition } from "bc-bot";
-import { Tool, def, checkRateLimit, pingLeashed } from "../shared";
+import { Tool, def, checkRateLimit, pingLeashed, settleRoomState } from "../shared";
 
 const SPACES = ["X", "M", "Asylum", ""] as const;
 const GAMES = [
@@ -188,6 +188,8 @@ export const createRoomTool: Tool = {
         var ok = await ctx.conn.ChatRoomJoin(roomDef.Name);
         if (ok) {
             pingLeashed(ctx);
+            // Let the server settle so the next room-state snapshot is fresh.
+            await settleRoomState();
             return `Existing room already had the same name. Joined room '${name}'.`;
         }
         if (!ok) {
@@ -201,6 +203,8 @@ export const createRoomTool: Tool = {
         }
         // Ping leashed characters so they follow the bot into the new room.
         pingLeashed(ctx);
+        // Let the server settle so the next room-state snapshot is fresh.
+        await settleRoomState();
         return `Created and joined room '${name}'. The bot is an admin of it.`;
     },
 };

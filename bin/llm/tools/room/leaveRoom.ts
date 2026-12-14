@@ -12,7 +12,7 @@
  * limitations under the License.
  */
 
-import { Tool, def, checkRateLimit } from "../shared";
+import { Tool, def, checkRateLimit, settleRoomState } from "../shared";
 
 export const leaveRoomTool: Tool = {
     name: "leaveRoom",
@@ -24,13 +24,15 @@ export const leaveRoomTool: Tool = {
         "Leave the current room. The bot will be outside any room afterwards and can join another with joinRoom or create one with createRoom.",
         {},
     ),
-    handler: (args, ctx) => {
+    handler: async (args, ctx) => {
         const room = ctx.conn.chatRoom;
         if (!room) return "Error: not in a room.";
         const limited = checkRateLimit(ctx);
         if (limited) return limited;
 
         ctx.conn.ChatRoomLeave();
+        // Let the server settle so the next room-state snapshot is fresh.
+        await settleRoomState();
         return `Left room '${room.Name}'.`;
     },
 };

@@ -12,7 +12,7 @@
  * limitations under the License.
  */
 
-import { Tool, def, checkRateLimit, pingLeashed } from "../shared";
+import { Tool, def, checkRateLimit, pingLeashed, settleRoomState } from "../shared";
 
 export const joinRoomTool: Tool = {
     name: "joinRoom",
@@ -48,6 +48,8 @@ export const joinRoomTool: Tool = {
         }
         // Ping leashed characters so they follow the bot into the new room.
         pingLeashed(ctx);
+        // Let the server settle so the next room-state snapshot is fresh.
+        await settleRoomState();
         return `Joined room '${name}'.`;
     },
 };

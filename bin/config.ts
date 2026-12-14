@@ -93,6 +93,11 @@ export interface LLMConfig {
     /** Max tool-call iterations per agent turn. @default 5 */
     maxToolIterations?: number;
     /**
+     * Hard cap on assistant messages per agent turn. When reached, the loop
+     * stops and endTurn is forced. Bounds long tool-loop runs. @default 12
+     */
+    maxMessagesPerTurn?: number;
+    /**
      * Delay (ms) between consecutive tool calls in a batch, so the game
      * server receives the resulting messages in a stable order. @default 150
      */
@@ -128,6 +133,13 @@ export interface LLMConfig {
     feedbackFile?: string;
     /** Max chat-history messages kept in context. @default 40 */
     historyLength?: number;
+    /**
+     * Optional token budget for the rolling history, estimated as chars/4.
+     * When set, trimming also drops the oldest entries until the estimate
+     * fits, keeping a minimum-recent floor. Omit to disable (count-based
+     * trimming only).
+     */
+    historyCharBudget?: number;
     /** Max characters of a character's bio (Description) shown in room state. 0 hides bios. @default 200 */
     bioLength?: number;
     /** Sampling temperature. @default 0.8 */

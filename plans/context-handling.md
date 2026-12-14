@@ -35,6 +35,6 @@ Context length is a non-issue at 128k, so token-aware trimming is low priority. 
 3. Sync/await room state after room-change tools and leash-follows, or annotate snapshot.
 4. Add repeat-call detector + near-duplicate sendMessage guard + nudge/force endTurn + per-turn message cap.
 5. Label/group trailing user messages.
-6. Token/char-budget trimming with minimum-recent floor (optional, low priority).
-7. Merge consecutive same-role entries (respecting tool_calls/tool contract).
+6. Merge consecutive same-role entries (respecting tool_calls/tool contract).
+7. Token/char-budget trimming with minimum-recent floor (optional, low priority).
 8. Verify against `llm.log` scenarios and debug server `/history` + `/snapshot`.

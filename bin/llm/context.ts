@@ -149,6 +149,13 @@ export interface HistoryEntry {
  */
 export class ContextBuilder {
     private history: HistoryEntry[] = [];
+    /**
+     * Monotonic count of every entry ever recorded, never reset by trimming.
+     * The agent's mid-turn watermark is a value of this counter, so it stays
+     * valid across trims (a plain array index would point past the newest
+     * entries after a splice).
+     */
+    private recordedCount = 0;
     /** Activities contributing prompt material, in registration order. */
     private activities: LLMActivity[] = [];
     /** Provider for the live ActivityContext handed to activity hooks. */
@@ -159,7 +166,23 @@ export class ContextBuilder {
         private maxHistory: number = 40,
         private bioLength: number = 2000,
         private participants?: Set<number>,
+        /**
+         * Optional token budget (estimated as chars/4) for the history. When
+         * set, trimming also drops oldest entries until the estimate fits,
+         * keeping a minimum-recent floor so the conversation never empties.
+         */
+        private charBudget?: number,
     ) {}
+
+    /**
+     * Append an entry and trim. The single write path, so `recordedCount`
+     * and trimming can never drift apart.
+     */
+    private push(entry: HistoryEntry): void {
+        this.history.push(entry);
+        this.recordedCount += 1;
+        this.trim();
+    }
 
     /**
      * Attach the activities whose prompt material should be included.
@@ -181,7 +204,7 @@ export class ContextBuilder {
         sender: API_Character,
         message: BC_Server_ChatRoomMessage,
     ): void {
-        this.history.push({
+        this.push({
             ts: Date.now(),
             role: "user",
             speaker: displayName(sender),
@@ -189,7 +212,6 @@ export class ContextBuilder {
             type: message.Type,
             content: messageContent(message),
         });
-        this.trim();
     }
 
     /**
@@ -201,42 +223,39 @@ export class ContextBuilder {
      * them.
      */
     recordOutgoing(type: string, content: string): void {
-        this.history.push({
+        this.push({
             ts: Date.now(),
             role: "assistant",
             type,
             content,
         });
-        this.trim();
     }
 
     /**
      * Record a system note (e.g. a safeword event) into the history.
      */
     recordSystem(content: string): void {
-        this.history.push({
+        this.push({
             ts: Date.now(),
             role: "user",
             speaker: "SYSTEM",
             content,
         });
-        this.trim();
     }
 
     /**
      * Record an action the bot itself performed (item applied/removed,
      * shock sent, vibrator adjusted, ...) into the history so the model
-     * remembers what it did across turns. Rendered as a plain assistant
-     * line, e.g. "Applied ItemNeckAccessories:Collar to Alice."
+     * remembers what it did across turns. Rendered as a marked assistant
+     * line, e.g. "[action] Applied ItemNeckAccessories:Collar to Alice."
      */
     recordAction(content: string): void {
-        this.history.push({
+        this.push({
             ts: Date.now(),
             role: "assistant",
             type: "Action",
             content,
         });
-        this.trim();
     }
 
     /**
@@ -250,18 +269,39 @@ export class ContextBuilder {
      * sentence for leash-follows.
      */
     recordRoomChange(content: string): void {
-        this.history.push({
+        this.push({
             ts: Date.now(),
             role: "assistant",
             type: "RoomChange",
             content,
         });
-        this.trim();
     }
 
+    /**
+     * Trim the history to the configured limits:
+     *  - hard cap on entry count (`maxHistory`), and
+     *  - optional token budget (estimated as chars/4 per entry) when
+     *    `charBudget` was configured.
+     *
+     * Both trims keep a minimum-recent floor (half of `maxHistory`, at least
+     * 10 entries) so the conversation never empties out entirely.
+     */
     private trim(): void {
+        const floor = Math.max(10, Math.floor(this.maxHistory / 2));
         if (this.history.length > this.maxHistory) {
-            this.history.splice(0, this.history.length - this.maxHistory);
+            const dropTo = Math.max(floor, this.maxHistory);
+            this.history.splice(0, this.history.length - dropTo);
+        }
+        if (this.charBudget !== undefined && this.charBudget > 0) {
+            let chars = 0;
+            for (const h of this.history) chars += h.content.length;
+            while (
+                this.history.length > floor &&
+                chars / 4 > this.charBudget
+            ) {
+                const dropped = this.history.shift();
+                if (dropped) chars -= dropped.content.length;
+            }
         }
     }
 
@@ -273,7 +313,20 @@ export class ContextBuilder {
     }
 
     /**
+     * The monotonic count of entries ever recorded. The agent uses this as
+     * its mid-turn watermark: unlike an array index it survives trimming.
+     */
+    getRecordedCount(): number {
+        return this.recordedCount;
+    }
+
+    /**
      * Format a single history entry as an LLM user/assistant message.
+     *
+     * Assistant entries carry a type marker so the model can tell its own
+     * speech apart from its tool results and room changes: without it,
+     * "Created and joined room 'X'" reads as dialogue the bot said, and the
+     * model responds to its own output.
      */
     private formatEntry(h: HistoryEntry): {
         role: "user" | "assistant";
@@ -281,7 +334,13 @@ export class ContextBuilder {
     } {
         const ts = formatTimestamp(h.ts);
         if (h.role === "assistant") {
-            return { role: "assistant", content: `${ts} ${h.content}` };
+            const marker =
+                h.type === "Action"
+                    ? "[action] "
+                    : h.type === "RoomChange"
+                      ? "[room-change] "
+                      : "";
+            return { role: "assistant", content: `${ts} ${marker}${h.content}` };
         }
         const prefix =
             h.speaker === "SYSTEM"
@@ -291,27 +350,60 @@ export class ContextBuilder {
     }
 
     /**
-     * Return the history as LLM user/assistant messages.
+     * Merge consecutive same-role formatted messages into one, joining their
+     * lines with newlines. This removes the "3 user then 10 assistant" wall
+     * and makes the new-vs-old boundary explicit.
+     *
+     * Assistant messages that carry `tool_calls` are never merged (they are
+     * followed by `tool` messages, and the API contract requires each
+     * assistant tool-call message to be immediately followed by its tool
+     * results), so merging only applies to plain assistant text.
      */
-    toMessages(): { role: "user" | "assistant"; content: string }[] {
-        return this.history.map((h) => this.formatEntry(h));
+    private mergeConsecutive(
+        messages: { role: "user" | "assistant"; content: string }[],
+    ): { role: "user" | "assistant"; content: string }[] {
+        const out: { role: "user" | "assistant"; content: string }[] = [];
+        for (const m of messages) {
+            const last = out[out.length - 1];
+            if (last && last.role === m.role) {
+                last.content = `${last.content}\n${m.content}`;
+            } else {
+                out.push({ ...m });
+            }
+        }
+        return out;
     }
 
     /**
-     * Return the history entries from `index` onward, formatted as LLM
-     * messages, optionally filtered by role. Used to refresh mid-turn context
-     * without re-sending the whole history: the agent tracks a watermark of
-     * how many entries it has already included, and each iteration appends
-     * only the new entries (in their original order) plus a fresh snapshot.
+     * Return the history as LLM user/assistant messages, with consecutive
+     * same-role entries merged.
+     */
+    toMessages(): { role: "user" | "assistant"; content: string }[] {
+        return this.mergeConsecutive(this.history.map((h) => this.formatEntry(h)));
+    }
+
+    /**
+     * Return the history entries recorded after watermark `index` (a value
+     * of {@link getRecordedCount}), formatted as LLM messages, optionally
+     * filtered by role. Used to refresh mid-turn context without re-sending
+     * the whole history: each iteration appends only the new entries (in
+     * their original order) plus a fresh snapshot.
+     *
+     * The watermark is a monotonic recorded-count, not an array index, so it
+     * stays correct even when trimming splices the front of the history.
      */
     getMessagesSince(
         index: number,
         roles?: ("user" | "assistant")[],
     ): { role: "user" | "assistant"; content: string }[] {
-        return this.history
-            .slice(index)
-            .map((h) => this.formatEntry(h))
-            .filter((m) => !roles || roles.includes(m.role));
+        const offset = Math.max(0, this.recordedCount - this.history.length);
+        const from = Math.max(0, index - offset);
+        return this.mergeConsecutive(
+            this.history
+                .slice(from)
+                .map((h) => this.formatEntry(h))
+                .filter((m) => !roles || roles.includes(m.role)),
+        );
     }
 
     /**

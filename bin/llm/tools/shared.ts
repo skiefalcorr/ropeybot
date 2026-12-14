@@ -272,3 +272,17 @@ export function pingLeashed(ctx: ToolContext): void {
         ctx.conn.AccountBeep(memberNumber, "Leash");
     }
 }
+
+/**
+ * Give the server a moment to settle after a room change, so the fresh
+ * room-state snapshot the agent builds on the next iteration reflects the
+ * new room instead of a stale one.
+ *
+ * `ChatRoomJoin`/`ChatRoomCreate` already await the room sync, but the
+ * member/character sync messages that follow can lag a few hundred ms
+ * behind. A short settle delay closes that gap without meaningfully
+ * slowing the turn.
+ */
+export function settleRoomState(ms: number = 250): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}

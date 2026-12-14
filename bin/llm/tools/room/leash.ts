@@ -21,6 +21,7 @@ import {
     requireParticipant,
     requireUnrestrained,
     checkRateLimit,
+    settleRoomState,
 } from "../shared";
 
 export const leashTool: Tool = {
@@ -41,7 +42,7 @@ export const leashTool: Tool = {
         },
         ["memberNumber", "action"],
     ),
-    handler: (args, ctx) => {
+    handler: async (args, ctx) => {
         const memberNumber = args.memberNumber as number;
         const action = args.action as string;
         const target = findCharacter(ctx.conn, args);
@@ -74,6 +75,8 @@ export const leashTool: Tool = {
             // Msg that leashes
             ctx.conn.SendMessage("Hidden", "HoldLeash", memberNumber);
             ctx.leashed.set(memberNumber, Date.now());
+            // Let the server settle so the next room-state snapshot is fresh.
+            await settleRoomState();
             return `Holding ${displayName(target)}'s leash. They must now follow you.`;
         }
         if (action === "release") {
@@ -87,6 +90,8 @@ export const leashTool: Tool = {
             }
             ctx.conn.SendMessage("Hidden", "StopHoldLeash", memberNumber);
             ctx.leashed.delete(memberNumber);
+            // Let the server settle so the next room-state snapshot is fresh.
+            await settleRoomState();
             return `Released ${displayName(target)}'s leash.`;
         }
         return "Error: action must be 'hold' or 'release'.";

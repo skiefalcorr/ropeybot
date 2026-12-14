@@ -59,6 +59,35 @@ export interface ToolLogEntry {
     result: string;
 }
 
+/**
+ * Stable JSON stringification: object keys are sorted so two calls with the
+ * same arguments in a different key order produce the same signature. Used
+ * by the per-turn repeat-call detector.
+ */
+function stableStringify(value: unknown): string {
+    if (value === null || typeof value !== "object") return JSON.stringify(value);
+    if (Array.isArray(value)) {
+        return `[${value.map(stableStringify).join(",")}]`;
+    }
+    const entries = Object.entries(value as Record<string, unknown>)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v)}`);
+    return `{${entries.join(",")}}`;
+}
+
+/**
+ * Normalize a message for near-duplicate comparison: lowercase, strip
+ * punctuation and collapse whitespace. Two messages that differ only in
+ * case/punctuation/spacing count as the same.
+ */
+function normalizeMessage(content: string): string {
+    return content
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}\s]/gu, "")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
 export class LLMAgent {
     private client: LLMClient;
     private tools: Tool[];
@@ -124,6 +153,8 @@ export class LLMAgent {
             config.historyLength ?? 40,
             config.bioLength ?? 200,
             this.ctx.participants,
+            // Optional token budget for the history (chars/4 estimate).
+            config.historyCharBudget,
         );
 
         if (config.llmLog) {
@@ -433,7 +464,6 @@ export class LLMAgent {
     }
 
     private async executeTurn(events: string[]): Promise<void> {
-        const me = this.conn.Player;
         const room = this.conn.chatRoom;
         if (!room) return;
 
@@ -447,10 +477,6 @@ export class LLMAgent {
         const messages: LLMMessage[] = [
             { role: "system", content: systemPrompt },
             ...this.contextBuilder.toMessages(),
-            {
-                role: "user",
-                content: this.contextBuilder.buildRoomStateMessage(this.conn),
-            },
         ];
 
         // Watermark of how many history entries are already reflected in
@@ -458,31 +484,21 @@ export class LLMAgent {
         // original order) plus a fresh room-state snapshot, so the model sees
         // mid-turn events and its own actions' effects without re-sending the
         // whole history.
-        let historyWatermark = this.contextBuilder.getHistory().length;
+        //
+        // The watermark is a monotonic recorded-count (not an array index),
+        // so it stays valid even when trimming splices the front of the
+        // history mid-turn.
+        let historyWatermark = this.contextBuilder.getRecordedCount();
 
-        //it seems that separately passing events is not really needed
-        // if (events.length > 0) {
-        //     messages.push({
-        //         role: "user",
-        //         content:
-        //             "New events in the room:\n" +
-        //             events.join("\n") +
-        //             "\n\nRespond in character. Use tools for everything. But you can write OOC messages in parentheses (Like this) if you want.",
-        //     });
-        // } else {
-        //     messages.push({
-        //         role: "user",
-        //         content:
-        //             //"Continue the roleplay. Act if something feels appropriate, or stay silent.",
-        //             "Respond in character. Use tools for everything. But you can write OOC messages in parentheses (Like this) if you want."
-        //     });
-        // }
-        messages.push({
-            role: "user",
-            content:
-                //"Continue the roleplay. Act if something feels appropriate, or stay silent.",
-                "Respond in character. Use tools for everything. But you can write OOC messages in parentheses (Like this) if you want.",
-        });
+        // The trailing user message: the fresh room-state snapshot merged
+        // with the "respond in character" prompt, so the model sees ONE
+        // labelled user turn instead of two unlabeled ones stacked together.
+        // Rebuilt (and replaced in place) on every iteration.
+        const trailingPrompt = {
+            role: "user" as const,
+            content: this.buildTrailingPrompt(),
+        };
+        messages.push(trailingPrompt);
 
         const maxIterations = this.config.maxToolIterations ?? 5;
         const toolDefs = this.tools.map((t) => t.definition);
@@ -499,17 +515,43 @@ export class LLMAgent {
         // which "thinking" emoticon to show before the next LLM call.
         let prevBatchHadLookup = false;
 
+        // --- Loop guards (all per-turn; no cross-turn leakage) ---
+        // Repeat-call detector: signature -> count of identical calls this
+        // turn. At 3 identical calls the model is told to vary or move on.
+        const callCounts = new Map<string, number>();
+        // Normalized contents of sendMessage calls this turn, for the
+        // near-duplicate guard.
+        const sentMessages: string[] = [];
+        // Assistant messages produced this turn (hard cap).
+        let assistantMessagesThisTurn = 0;
+        const maxMessagesPerTurn = this.config.maxMessagesPerTurn ?? 12;
+        // Set once the model has been nudged to finish; the next iteration
+        // then forces endTurn via tool_choice "required".
+        let forceEndTurn = false;
+
         try {
             for (let i = 0; i < maxIterations; i++) {
                 // Feedback: "Wardrobe" while deciding what to do with lookup
                 // results, "Coding" while generating normally.
                 this.setEmoticon(prevBatchHadLookup ? "Wardrobe" : "Coding");
 
+                // When forced, only endTurn is offered and the call is
+                // required, so the loop cannot continue past this point.
+                const iterationOptions: LLMChatOptions = forceEndTurn
+                    ? {
+                          ...chatOptions,
+                          tools: toolDefs.filter(
+                              (t) => t.function.name === "endTurn",
+                          ),
+                          tool_choice: "required",
+                      }
+                    : chatOptions;
+
                 let result;
-                this.logger?.logRequest(messages, chatOptions);
+                this.logger?.logRequest(messages, iterationOptions);
                 const t0 = Date.now();
                 try {
-                    result = await this.client.chat(messages, chatOptions);
+                    result = await this.client.chat(messages, iterationOptions);
                 } catch (e) {
                     console.error("LLM chat error:", e);
                     this.logger?.logError(String(e));
@@ -528,6 +570,16 @@ export class LLMAgent {
                 // No content and no tool calls: nothing to do.
                 if (result.toolCalls.length === 0) {
                     return;
+                }
+
+                // Hard per-turn message cap: count this assistant message and
+                // stop the loop if the cap is reached.
+                assistantMessagesThisTurn += 1;
+                if (assistantMessagesThisTurn >= maxMessagesPerTurn) {
+                    console.warn(
+                        `LLM agent hit the per-turn message cap (${maxMessagesPerTurn}); forcing endTurn.`,
+                    );
+                    forceEndTurn = true;
                 }
 
                 // Append the assistant message with tool calls. Echo back
@@ -563,6 +615,9 @@ export class LLMAgent {
                 const hasLookup = blockingLookup.length > 0;
                 const hasBlocking = hasLookup || blockingOther.length > 0;
                 let endTurnRequested = false;
+                // Loop-guard notes collected for this batch, appended to the
+                // tool results so the model sees them on the next iteration.
+                const guardNotes: string[] = [];
                 const toolCallDelayMs = this.config.toolCallDelayMs ?? 500;
                 for (let i = 0; i < result.toolCalls.length; i++) {
                     // Small pause between tool calls so the game server
@@ -596,8 +651,31 @@ export class LLMAgent {
                     console.log(`  -> ${resultText.slice(0, 200)}`);
                     this.recordToolLog("llm", name, args, resultText);
 
-                    // Record outgoing messages so the LLM knows what it said.
+                    // --- Repeat-call detector ---
+                    const signature = `${name}:${stableStringify(args)}`;
+                    const count = (callCounts.get(signature) ?? 0) + 1;
+                    callCounts.set(signature, count);
+                    if (count === 3) {
+                        guardNotes.push(
+                            `You called ${name} with the same arguments 3 times. Vary it or move on.`,
+                        );
+                    }
+
+                    // --- Near-duplicate sendMessage guard ---
                     if (name === "sendMessage" && args.content) {
+                        const normalized = normalizeMessage(
+                            String(args.content),
+                        );
+                        const duplicate = sentMessages.some(
+                            (m) => m === normalized,
+                        );
+                        sentMessages.push(normalized);
+                        if (duplicate) {
+                            guardNotes.push(
+                                "You sent a message you already sent this turn. Say something new or finish with endTurn.",
+                            );
+                        }
+                        // Record outgoing messages so the LLM knows what it said.
                         this.contextBuilder.recordOutgoing(
                             String(args.type ?? "Chat"),
                             String(args.content),
@@ -638,9 +716,33 @@ export class LLMAgent {
                     });
                 }
 
+                // Append any loop-guard notes as a user message after the
+                // tool results, so the model sees them before deciding.
+                if (guardNotes.length > 0) {
+                    messages.push({
+                        role: "user",
+                        content: guardNotes.join("\n"),
+                    });
+                }
+
                 // If the model called endTurn, stop the loop.
                 if (endTurnRequested) {
                     return;
+                }
+
+                // --- Nudge-to-endTurn ---
+                // Repeated repeats without endTurn: tell the model to finish,
+                // and force endTurn on the next iteration.
+                const repeatedCalls = [...callCounts.values()].filter(
+                    (c) => c >= 3,
+                ).length;
+                if (repeatedCalls > 0 && !forceEndTurn) {
+                    messages.push({
+                        role: "user",
+                        content:
+                            "You are repeating yourself. Finish with endTurn now.",
+                    });
+                    forceEndTurn = true;
                 }
 
                 prevBatchHadLookup = hasLookup;
@@ -662,16 +764,13 @@ export class LLMAgent {
                     historyWatermark,
                     ["user"],
                 );
-                historyWatermark = this.contextBuilder.getHistory().length;
+                historyWatermark = this.contextBuilder.getRecordedCount();
                 for (const entry of newEntries) {
                     messages.push(entry);
                 }
-                messages.push({
-                    role: "user",
-                    content: this.contextBuilder.buildRoomStateMessage(
-                        this.conn,
-                    ),
-                });
+                // Replace the trailing prompt in place with a fresh snapshot
+                // so it stays the LAST user message.
+                trailingPrompt.content = this.buildTrailingPrompt();
             }
 
             console.warn(
@@ -681,6 +780,18 @@ export class LLMAgent {
             // Idle: clear the feedback emoticon on every exit path.
             this.setEmoticon(null);
         }
+    }
+
+    /**
+     * Build the trailing user message: the fresh room-state snapshot merged
+     * with the "respond in character" prompt, so the model sees ONE labelled
+     * user turn instead of two unlabeled ones stacked together.
+     */
+    private buildTrailingPrompt(): string {
+        return (
+            this.contextBuilder.buildRoomStateMessage(this.conn) +
+            "\n\nRespond in character. Use tools for everything. But you can write OOC messages in parentheses (Like this) if you want."
+        );
     }
 
     /**
