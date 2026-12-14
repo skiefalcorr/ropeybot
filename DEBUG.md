@@ -68,6 +68,27 @@ curl -s -X POST http://127.0.0.1:9377/tool -d '{"name":"addItem","args":{"name":
 Note: on Windows `cmd.exe`, JSON in `-d` needs single quotes around the body or
 a here-file; in PowerShell use `--data-raw`.
 
+### `GET /snapshot?member=N`
+
+The exact room-state text the model is fed, rendered on demand without running
+an LLM turn. Use it to confirm what the model actually sees after driving tools
+by hand — item variants, poses, activity annotations — instead of digging
+through `llm.log` hoping a turn happened to fire.
+
+`?member=<number>` narrows the output to that character plus the bot; without
+it every character in the room is included.
+
+```
+curl -s "http://127.0.0.1:9377/snapshot"
+curl -s "http://127.0.0.1:9377/snapshot?member=196880"
+```
+
+The in-game equivalent is the superuser-only `!snapshot [memberNumber]`, always
+whispered. It truncates at 1850 chars, because the server caps chat messages at
+2000 and `API_Connector.SendMessage` would split the overflow into a second
+message cutting the snapshot mid-line; the full text is only guaranteed over
+HTTP.
+
 ### `GET /toollog?limit=N`
 
 The agent's tool-invocation ring buffer (last 50 entries, oldest first),
@@ -201,6 +222,14 @@ Why:
   are reported separately — `bin/hub/logic/kidnappersGameRoom.ts` relies on
   that distinction.
 - Vibrator state is folded into the value (`Vibrator [vibe:high]`).
+- **Extended items carry their selected variant in brackets**:
+  `ItemTorso:HempRopeHarness [Star]`, and modular items list only the modules
+  that are not on their default index (`ItemMisc:PetPost [l2,s3]`). This is what
+  lets the model see _which_ configuration is worn rather than only _what_ is
+  worn, and it reports configurations the player set themselves in the game, not
+  just ones the bot applied (observed live: `Bracelet:Wristband [p1]` on an
+  untouched character). Single-option configs and all-default modular items are
+  left unannotated on purpose, so the brackets never become noise.
 - `restrained` and `gagged` are **not** in the summary: both are derivable
   from the slot list, and a flag disagreeing with the list would be worse
   than either alone. `naked` stays because it also weighs clothing.
@@ -235,12 +264,12 @@ is forgotten on the next turn.
 
 Current assignments:
 
-| Tools                                                                                                                          | Flags                                     |
-| ------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------- |
-| `listItems`, `listClothing`, `listPoses`, `getRiddles`, `getRiddleStatus`                                                      | `lookup`                                  |
-| `getSingleRiddle`                                                                                                              | `lookup` + `history: "action"`            |
-| `createRoom`, `joinRoom`, `leaveRoom`                                                                                          | `blocksEndTurn` + `history: "roomChange"` |
-| `addItem`, `removeItem`, `stripAll`, `setVibrator`, `sendShock`, `lockItem`, `assignRiddle`, `markRiddleResult`, `clearRiddle` | `history: "action"`                       |
+| Tools                                                                                                                                             | Flags                                     |
+| ------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
+| `listItems`, `listClothing`, `listPoses`, `listExtendedOptions`, `getRiddles`, `getRiddleStatus`                                                  | `lookup`                                  |
+| `getSingleRiddle`                                                                                                                                 | `lookup` + `history: "action"`            |
+| `createRoom`, `joinRoom`, `leaveRoom`                                                                                                             | `blocksEndTurn` + `history: "roomChange"` |
+| `addItem`, `removeItem`, `stripAll`, `setVibrator`, `sendShock`, `lockItem`, `setExtendedType`, `assignRiddle`, `markRiddleResult`, `clearRiddle` | `history: "action"`                       |
 
 The `endTurn` refusal names the tools actually present in the batch, so it
 stays accurate as tools are added.

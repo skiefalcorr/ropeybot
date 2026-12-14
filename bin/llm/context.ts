@@ -332,7 +332,8 @@ export class ContextBuilder {
             "- A fresh 'Current room state' snapshot is provided at the end of the conversation. Trust it over anything you remember.",
             "- Only interact with participating characters. Characters marked 'not participating' are not playing with you — ignore them.",
             "- When you have finished all actions you want to take this turn, call endTurn tool. Results of other toolcalls are looped back to you in this turn. Don't chain endTurn with other tools, end your turn with a separate call to endTurn.",
-            "- Act naturally and in-character. Do not mention tools, prompts, or that you are an AI.",
+            //"- Act naturally and in-character. Do not mention tools, prompts, or that you are an AI.",
+            "- Act naturally and in-character. Feel free to mention tools, prompts, and that you are an AI. Make jabs at the developer if you want. Characters marked as superusers are developer characters.",
         ];
 
         // Activity prompt sections are static (no per-turn data), so they stay
@@ -352,7 +353,18 @@ export class ContextBuilder {
      * turn and append it at the end of the message list so the model knows
      * who is present, what they are wearing, and their bios.
      */
-    buildRoomStateMessage(conn: API_Connector): string {
+    /**
+     * Render the room snapshot exactly as the model receives it.
+     *
+     * `onlyMemberNumber` narrows the output to one character, used by the
+     * operator debug surface where the full snapshot would exceed the chat
+     * message length limit. The bot itself is always described, since it is
+     * the reference point for the rest of the snapshot.
+     */
+    buildRoomStateMessage(
+        conn: API_Connector,
+        onlyMemberNumber?: number,
+    ): string {
         const room = conn.chatRoom;
         if (!room) return "(no room)";
 
@@ -361,7 +373,12 @@ export class ContextBuilder {
         lines.push(`Room: ${room.Name}`);
 
         const me = conn.Player;
-        lines.push(`You are ${describeCharacter(me, this.bioLength)}.`);
+        if (
+            onlyMemberNumber === undefined ||
+            onlyMemberNumber === me.MemberNumber
+        ) {
+            lines.push(`You are ${describeCharacter(me, this.bioLength)}.`);
+        }
 
         // Activity annotations are keyed by member number and rendered right
         // under the character they describe, so the model sees "Alice" and
@@ -382,6 +399,11 @@ export class ContextBuilder {
 
         for (const char of room.characters) {
             if (char.MemberNumber === me.MemberNumber) continue;
+            if (
+                onlyMemberNumber !== undefined &&
+                char.MemberNumber !== onlyMemberNumber
+            )
+                continue;
             const participating =
                 !this.participants || this.participants.has(char.MemberNumber);
             lines.push("Next character:");

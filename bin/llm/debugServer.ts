@@ -31,6 +31,7 @@ import { LLMAgent } from "./agent";
  *  - POST /tool        — run a tool directly: { "name": "...", "args": {...} }
  *  - GET  /toollog     — recent tool invocations (LLM + manual), ?limit=N
  *  - GET  /history     — rolling chat/action history fed to the LLM, ?limit=N
+ *  - GET  /snapshot    — the room-state text the model is given, ?member=N
  *  - GET  /llmlog      — last N entries of the llmLog JSONL file, ?limit=N
  *  - GET  /activities  — enabled activities and their debug snapshots
  *  - POST /activities/reset — reset one activity: { "id": "..." }
@@ -115,10 +116,7 @@ export class DebugServer {
                         snapshot: a.debugSnapshot?.(),
                     })),
                 );
-            } else if (
-                req.method === "POST" &&
-                path === "/activities/reset"
-            ) {
+            } else if (req.method === "POST" && path === "/activities/reset") {
                 const body = await this.readBody(req);
                 let parsed: { id?: unknown };
                 try {
@@ -159,6 +157,18 @@ export class DebugServer {
                 const limit = this.limitParam(url);
                 const history = this.agent.getHistory();
                 this.json(res, history.slice(-limit));
+            } else if (req.method === "GET" && path === "/snapshot") {
+                // Optional ?member=<number> narrows the snapshot to one
+                // character, mirroring the in-game `!snapshot` command.
+                const raw = url.searchParams.get("member");
+                const member =
+                    raw !== null && Number.isFinite(Number(raw))
+                        ? Number(raw)
+                        : undefined;
+                this.json(res, {
+                    member: member ?? "all",
+                    snapshot: this.agent.getRoomSnapshot(member),
+                });
             } else if (req.method === "GET" && path === "/llmlog") {
                 const limit = this.limitParam(url);
                 if (!this.llmLogPath) {

@@ -897,6 +897,22 @@ export class LLMAgent {
     }
 
     /**
+     * Render the room-state snapshot exactly as the model receives it, without
+     * running an LLM turn. Used by the debug server's /snapshot endpoint and
+     * the `!snapshot` operator command to verify what the model actually sees
+     * (e.g. whether an extended item's selected variant is reported).
+     *
+     * `memberNumber` narrows the output to one character, which keeps the
+     * result inside the chat message length limit when replying in game.
+     */
+    getRoomSnapshot(memberNumber?: number): string {
+        return this.contextBuilder.buildRoomStateMessage(
+            this.conn,
+            memberNumber,
+        );
+    }
+
+    /**
      * Append an entry to the tool-invocation ring buffer (max 50 entries).
      */
     private recordToolLog(

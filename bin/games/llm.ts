@@ -47,6 +47,14 @@ import {
 } from "../llm/activities/registry";
 
 /**
+ * Keep an in-game snapshot reply inside one chat message. The server caps
+ * messages at 2000 chars and `API_Connector.SendMessage` splits the overflow
+ * into a second message, which would cut the snapshot mid-line. The limit
+ * leaves room for the truncation notice appended after it.
+ */
+const SNAPSHOT_REPLY_LIMIT = 2000;
+
+/**
  * The LLM-powered roleplay game. It wires room events into an {@link LLMAgent}
  * which decides how the bot should react (chat, apply/remove items, change
  * poses, etc.) using a locally-served LLM with native tool calling.
@@ -163,6 +171,12 @@ export class LLMGame extends LogicBase {
             (c) => this.onCommandToolStatus(c.sender, c.message),
             { superuserOnly: true },
         );
+        reg(
+            "snapshot",
+            "The room-state text the model is given, verbatim.",
+            (c) => this.onCommandSnapshot(c.sender, c.args),
+            { superuserOnly: true, usage: "[memberNumber]", private: true },
+        );
     }
 
     /**
@@ -252,6 +266,39 @@ export class LLMGame extends LogicBase {
             return "Not authorized.";
         }
         return this.agent.getToolStatus();
+    };
+
+    /**
+     * `!snapshot [memberNumber]` — the exact room-state text the model is fed,
+     * rendered without running an LLM turn. Lets the operator confirm what the
+     * model actually sees (item variants, poses, activity annotations) after
+     * driving tools by hand.
+     *
+     * A member number narrows the output to that character plus the bot, which
+     * keeps the reply inside one chat message; the full snapshot is available
+     * from the debug server's GET /snapshot.
+     */
+    private onCommandSnapshot = (
+        sender: API_Character,
+        args: string[],
+    ): string => {
+        if (!this.isSuperuser(sender)) {
+            return "Not authorized.";
+        }
+        let member: number | undefined;
+        const raw = args[0];
+        if (raw !== undefined && raw !== "") {
+            member = Number(raw);
+            if (!Number.isInteger(member)) {
+                return `Not a member number: '${raw}'. Usage: !snapshot [memberNumber]`;
+            }
+        }
+        const snapshot = this.agent.getRoomSnapshot(member);
+        if (snapshot.length <= SNAPSHOT_REPLY_LIMIT) return snapshot;
+        return (
+            snapshot.slice(0, SNAPSHOT_REPLY_LIMIT) +
+            `\n…truncated (${snapshot.length} chars). Narrow it with !snapshot <memberNumber>, or use GET /snapshot on the debug server.`
+        );
     };
 
     /**
