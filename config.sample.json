@@ -62,6 +62,8 @@
         "bioLength": 200,
         "temperature": 0.8,
         "maxTokens": 512,
+        "_reasoningEffort": "Controls how much reasoning the model performs before responding. One of 'low', 'medium', 'high'. Supported by OpenAI-compatible reasoning models (e.g. o1, Qwen3). Omit to use the server default.",
+        "reasoningEffort": "medium",
         "timeoutMs": 120000,
         "safewords": ["red"],
         "safewordSuspendMs": 600000,

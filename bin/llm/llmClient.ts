@@ -72,6 +72,11 @@ export interface LLMChatOptions {
     tools?: LLMToolDefinition[];
     /** Force the model to call a tool (llama-server supports "required"). */
     tool_choice?: "auto" | "none" | "required";
+    /**
+     * Controls how much reasoning the model performs before responding.
+     * Supported by OpenAI-compatible reasoning models (e.g. o1, Qwen3).
+     */
+    reasoning_effort?: "low" | "medium" | "high";
 }
 
 export interface LLMChatResult {
@@ -117,6 +122,10 @@ export class LLMClient {
         if (options.tools && options.tools.length > 0) {
             body.tools = options.tools;
             body.tool_choice = options.tool_choice ?? "auto";
+        }
+
+        if (options.reasoning_effort) {
+            body.reasoning_effort = options.reasoning_effort;
         }
 
         const headers: Record<string, string> = {

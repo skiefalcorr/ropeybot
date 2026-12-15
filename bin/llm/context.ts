@@ -25,6 +25,7 @@ import { extendedAnnotation } from "./tools/extended/shared";
 import { vibratorState } from "./tools/modification/setVibrator";
 import { displayName } from "./tools/shared";
 import { LLMConfig } from "../config";
+import type { LLMMessage, LLMToolCall } from "./llmClient";
 import type { ActivityContext, LLMActivity } from "./activities/types";
 
 /**
@@ -120,7 +121,26 @@ export function stripBotDisclaimer(bio: string): string {
 }
 
 /**
+ * A single tool result paired with the call it answers.
+ */
+export interface ToolResultEntry {
+    /** The tool_call id this result answers. */
+    toolCallId: string;
+    /** The tool name (for the role:"tool" message's `name` field). */
+    name: string;
+    /** The result text fed back to the model. */
+    content: string;
+}
+
+/**
  * A single entry in the rolling chat history.
+ *
+ * Assistant entries come in two flavours:
+ *  - plain speech / action / room-change: `content` holds the text, rendered
+ *    as a single assistant message;
+ *  - a tool-call batch: `toolCalls` + `toolResults` hold the assistant's
+ *    calls and their results, rendered as an assistant message with
+ *    `tool_calls` followed by one `tool` message per result.
  */
 export interface HistoryEntry {
     /** Wall-clock time the entry was recorded. */
@@ -134,6 +154,16 @@ export interface HistoryEntry {
     /** Message type, e.g. Chat / Emote / Whisper. */
     type?: string;
     content: string;
+    /**
+     * Present on assistant entries that record a tool-call batch. The
+     * assistant message is rendered with these calls and an empty content.
+     */
+    toolCalls?: LLMToolCall[];
+    /**
+     * Present on assistant entries that record a tool-call batch. One entry
+     * per call, in call order, rendered as `role: "tool"` messages.
+     */
+    toolResults?: ToolResultEntry[];
 }
 
 /**
@@ -278,6 +308,28 @@ export class ContextBuilder {
     }
 
     /**
+     * Record a whole tool-call batch the bot executed into the history, so
+     * the model sees its own calls and their results as real `tool_calls` +
+     * `tool` pairs on later turns instead of flattened plain text.
+     *
+     * One entry per batch (not per call): the assistant message carries all
+     * the calls, followed by one `tool` message per result, in call order.
+     */
+    recordToolCall(
+        toolCalls: LLMToolCall[],
+        toolResults: ToolResultEntry[],
+    ): void {
+        this.push({
+            ts: Date.now(),
+            role: "assistant",
+            type: "ToolCall",
+            content: "",
+            toolCalls,
+            toolResults,
+        });
+    }
+
+    /**
      * Trim the history to the configured limits:
      *  - hard cap on entry count (`maxHistory`), and
      *  - optional token budget (estimated as chars/4 per entry) when
@@ -321,32 +373,51 @@ export class ContextBuilder {
     }
 
     /**
-     * Format a single history entry as an LLM user/assistant message.
+     * Format a single history entry as one or more LLM messages.
      *
-     * Assistant entries carry a type marker so the model can tell its own
-     * speech apart from its tool results and room changes: without it,
-     * "Created and joined room 'X'" reads as dialogue the bot said, and the
-     * model responds to its own output.
+     * Assistant entries that record a tool-call batch expand into an
+     * assistant message carrying `tool_calls` (with an explicit empty
+     * `content`, as llama-server and ported Gemma 4 turn builders expect)
+     * followed by one `role: "tool"` message per result, each with a
+     * matching `tool_call_id` and `name`. Plain assistant entries stay a
+     * single assistant message; user entries stay a single user message.
      */
-    private formatEntry(h: HistoryEntry): {
-        role: "user" | "assistant";
-        content: string;
-    } {
+    private formatEntry(h: HistoryEntry): LLMMessage[] {
         const ts = formatTimestamp(h.ts);
         if (h.role === "assistant") {
+            if (h.toolCalls && h.toolCalls.length > 0) {
+                const msgs: LLMMessage[] = [
+                    {
+                        role: "assistant",
+                        content: "",
+                        tool_calls: h.toolCalls,
+                    },
+                ];
+                for (const r of h.toolResults ?? []) {
+                    msgs.push({
+                        role: "tool",
+                        tool_call_id: r.toolCallId,
+                        name: r.name,
+                        content: r.content,
+                    });
+                }
+                return msgs;
+            }
             const marker =
                 h.type === "Action"
                     ? "[action] "
                     : h.type === "RoomChange"
                       ? "[room-change] "
                       : "";
-            return { role: "assistant", content: `${ts} ${marker}${h.content}` };
+            return [
+                { role: "assistant", content: `${ts} ${marker}${h.content}` },
+            ];
         }
         const prefix =
             h.speaker === "SYSTEM"
                 ? ""
                 : `[${h.speaker} (${h.type ?? "Chat"})] `;
-        return { role: "user", content: `${ts} ${prefix}${h.content}` };
+        return [{ role: "user", content: `${ts} ${prefix}${h.content}` }];
     }
 
     /**
@@ -354,18 +425,22 @@ export class ContextBuilder {
      * lines with newlines. This removes the "3 user then 10 assistant" wall
      * and makes the new-vs-old boundary explicit.
      *
-     * Assistant messages that carry `tool_calls` are never merged (they are
-     * followed by `tool` messages, and the API contract requires each
-     * assistant tool-call message to be immediately followed by its tool
-     * results), so merging only applies to plain assistant text.
+     * Messages that carry `tool_calls` and all `tool` messages are never
+     * merged: the API contract requires each assistant tool-call message to
+     * be immediately followed by its tool results, and the jinja template's
+     * tool scan stops at the first non-tool message after an assistant.
      */
-    private mergeConsecutive(
-        messages: { role: "user" | "assistant"; content: string }[],
-    ): { role: "user" | "assistant"; content: string }[] {
-        const out: { role: "user" | "assistant"; content: string }[] = [];
+    private mergeConsecutive(messages: LLMMessage[]): LLMMessage[] {
+        const out: LLMMessage[] = [];
         for (const m of messages) {
             const last = out[out.length - 1];
-            if (last && last.role === m.role) {
+            const mergeable =
+                last &&
+                last.role === m.role &&
+                last.role !== "tool" &&
+                !last.tool_calls &&
+                !m.tool_calls;
+            if (mergeable) {
                 last.content = `${last.content}\n${m.content}`;
             } else {
                 out.push({ ...m });
@@ -375,11 +450,13 @@ export class ContextBuilder {
     }
 
     /**
-     * Return the history as LLM user/assistant messages, with consecutive
-     * same-role entries merged.
+     * Return the history as LLM messages, with consecutive same-role entries
+     * merged.
      */
-    toMessages(): { role: "user" | "assistant"; content: string }[] {
-        return this.mergeConsecutive(this.history.map((h) => this.formatEntry(h)));
+    toMessages(): LLMMessage[] {
+        return this.mergeConsecutive(
+            this.history.flatMap((h) => this.formatEntry(h)),
+        );
     }
 
     /**
@@ -395,14 +472,18 @@ export class ContextBuilder {
     getMessagesSince(
         index: number,
         roles?: ("user" | "assistant")[],
-    ): { role: "user" | "assistant"; content: string }[] {
+    ): LLMMessage[] {
         const offset = Math.max(0, this.recordedCount - this.history.length);
         const from = Math.max(0, index - offset);
         return this.mergeConsecutive(
             this.history
                 .slice(from)
-                .map((h) => this.formatEntry(h))
-                .filter((m) => !roles || roles.includes(m.role)),
+                .flatMap((h) => this.formatEntry(h))
+                .filter(
+                    (m) =>
+                        !roles ||
+                        roles.includes(m.role as "user" | "assistant"),
+                ),
         );
     }
 

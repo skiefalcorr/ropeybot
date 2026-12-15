@@ -18,7 +18,7 @@ import {
     BC_Server_ChatRoomMessage,
     type RoomDefinition,
 } from "bc-bot";
-import { LLMClient, LLMChatOptions, LLMMessage } from "./llmClient";
+import { LLMClient, LLMChatOptions, LLMMessage, LLMToolCall } from "./llmClient";
 import {
     buildTools,
     resolveTools,
@@ -507,6 +507,7 @@ export class LLMAgent {
             temperature: this.config.temperature ?? 0.8,
             max_tokens: this.config.maxTokens ?? 512,
             tools: toolDefs.length > 0 ? toolDefs : undefined,
+            reasoning_effort: this.config.reasoningEffort,
         };
 
         this.logger?.newTurn();
@@ -589,7 +590,7 @@ export class LLMAgent {
                 // never leaks between turns.)
                 messages.push({
                     role: "assistant",
-                    content: null,
+                    content: "",
                     tool_calls: result.toolCalls,
                     ...(result.reasoningContent
                         ? { reasoning_content: result.reasoningContent }
@@ -619,6 +620,15 @@ export class LLMAgent {
                 // tool results so the model sees them on the next iteration.
                 const guardNotes: string[] = [];
                 const toolCallDelayMs = this.config.toolCallDelayMs ?? 500;
+                // Collect the batch's calls and results so the whole batch can
+                // be recorded into the cross-turn history as one assistant
+                // tool_calls entry + matching tool messages.
+                const batchCalls: LLMToolCall[] = [];
+                const batchResults: {
+                    toolCallId: string;
+                    name: string;
+                    content: string;
+                }[] = [];
                 for (let i = 0; i < result.toolCalls.length; i++) {
                     // Small pause between tool calls so the game server
                     // receives the resulting messages in a stable order.
@@ -675,16 +685,7 @@ export class LLMAgent {
                                 "You sent a message you already sent this turn. Say something new or finish with endTurn.",
                             );
                         }
-                        // Record outgoing messages so the LLM knows what it said.
-                        this.contextBuilder.recordOutgoing(
-                            String(args.type ?? "Chat"),
-                            String(args.content),
-                        );
                     }
-
-                    // Persist the result across turns when the tool asks for
-                    // it, so the model remembers what it did.
-                    this.recordToolHistory(name, resultText);
 
                     if (name === "endTurn") {
                         if (hasBlocking) {
@@ -714,7 +715,19 @@ export class LLMAgent {
                         name,
                         content: resultText,
                     });
+                    batchCalls.push(call);
+                    batchResults.push({
+                        toolCallId: call.id,
+                        name,
+                        content: resultText,
+                    });
                 }
+
+                // Persist the whole batch into the cross-turn history as one
+                // assistant tool_calls entry + matching tool messages, so the
+                // model sees its own calls and results as real tool calls on
+                // later turns instead of flattened plain text.
+                this.contextBuilder.recordToolCall(batchCalls, batchResults);
 
                 // Append any loop-guard notes as a user message after the
                 // tool results, so the model sees them before deciding.
@@ -754,8 +767,8 @@ export class LLMAgent {
                 //
                 // Only user entries are appended: the bot's own actions are
                 // already visible as the `tool` results above, and appending
-                // the assistant history entries (recorded via recordOutgoing /
-                // recordAction) here would place an assistant message AFTER a
+                // the assistant history entries (recorded via recordToolCall /
+                // recordOutgoing) here would place an assistant message AFTER a
                 // tool message, which violates the API rule that a tool message
                 // must be immediately followed by the assistant message that
                 // made those calls. The fresh snapshot is the authoritative

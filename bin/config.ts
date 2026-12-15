@@ -146,6 +146,12 @@ export interface LLMConfig {
     temperature?: number;
     /** Max tokens per completion. @default 512 */
     maxTokens?: number;
+    /**
+     * Controls how much reasoning the model performs before responding.
+     * Supported by OpenAI-compatible reasoning models (e.g. o1, Qwen3).
+     * One of "low", "medium", "high". Omit to use the server default.
+     */
+    reasoningEffort?: "low" | "medium" | "high";
     /** Per-request timeout (ms). @default 120000 */
     timeoutMs?: number;
     /** Safewords that trigger an immediate strip + action suspension. @default ["red"] */
